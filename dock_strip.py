@@ -568,6 +568,14 @@ def run_dock_main(args: object) -> None:
     except Exception:
         log.exception("Could not start the periodic cleanup offer")
 
+    # Load while the owner is away, and who caused it (idle_watch): one Tk
+    # timer a minute; the process walk happens only on return, off the Tk thread.
+    try:
+        import idle_watch
+        idle_watch.start(root)
+    except Exception:
+        log.exception("Could not start the idle-load watch")
+
     psutil.cpu_percent(interval=0.1)
     place_counter = 0
 

@@ -103,6 +103,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "enabled": True,
         "interval_hours": 3,
     },
+    "idle_watch": {
+        # Load while nobody touches the keyboard or mouse: after idle_minutes
+        # away, CPU above busy_percent for busy_minutes in a row is written
+        # to the spike report and shown in a corner card on return, with the
+        # programs that ran with no visible window (idle_watch). It only asks.
+        "enabled": True,
+        "idle_minutes": 10,
+        "busy_percent": 25,
+        "busy_minutes": 5,
+    },
     "telegram": {
         # The owner's private chat with his bot (spend_reports). The bot token
         # itself is in Windows Credential Manager, never here.
