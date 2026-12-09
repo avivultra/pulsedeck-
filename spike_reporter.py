@@ -55,6 +55,26 @@ def _top_by_rss(limit: int = 8) -> list[tuple[str, int]]:
     return _scan_top_by_rss(limit)
 
 
+def _top_by_cpu(limit: int = 5) -> list[tuple[str, float, int]]:
+    """Programs using the most CPU right now, as (name, % of the machine,
+    process count): every process of one program summed, so twelve chrome.exe
+    at 3% each read as "chrome.exe 36%". From the sampler's snapshot only (no
+    scan on the Tk thread); empty when no sampler runs."""
+    try:
+        from process_monitor import peek_default_sampler
+        sampler = peek_default_sampler()
+        snap = sampler.snapshot() if sampler is not None else []
+    except Exception:
+        snap = []
+    totals: dict[str, list] = {}
+    for p in snap:
+        row = totals.setdefault(p.name.lower(), [p.name[:48], 0.0, 0])
+        row[1] += p.cpu_percent
+        row[2] += 1
+    ranked = sorted(totals.values(), key=lambda r: r[1], reverse=True)
+    return [(n, cpu, k) for n, cpu, k in ranked[:limit] if cpu >= 0.5]
+
+
 def _scan_top_by_rss(limit: int = 8) -> list[tuple[str, int]]:
     rows: list[tuple[str, int, int]] = []
     for p in psutil.process_iter(["pid", "name", "memory_info"]):
@@ -195,6 +215,13 @@ def maybe_append_spike_report(prev: Snapshot, curr: Snapshot, report_path: Path)
     if curr.temp_celsius is not None:
         parts.append(tr(f"- **טמפרטורה:** {curr.temp_celsius:.1f}°C",
                         f"- **Temperature:** {curr.temp_celsius:.1f}°C"))
+    by_cpu = _top_by_cpu(5)
+    if by_cpu:
+        parts.extend(["", tr("**מי תופס את המעבד עכשיו** (כל התהליכים של תוכנה ביחד):",
+                             "**Using the CPU right now** (all processes of a program together):"), ""])
+        for i, (name, cpu, count) in enumerate(by_cpu, 1):
+            many = tr(f" · {count} תהליכים", f" · {count} processes") if count > 1 else ""
+            parts.append(f"{i}. `{name}` — {cpu:.1f}%{many}")
     parts.extend(
         [
             "",

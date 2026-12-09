@@ -594,6 +594,42 @@ class TestPerformanceAndUx(unittest.TestCase):
         scan.assert_not_called()
         self.assertEqual(top, [("big.exe", 900 * 1024 * 1024)])
 
+    def test_spike_entry_names_who_uses_the_cpu(self) -> None:
+        # A CPU spike entry used to list memory only, so the culprit of a
+        # 100% CPU minute was not in it. Now the top programs by CPU are, each
+        # program's processes summed (twelve chrome.exe read as one line).
+        from unittest import mock
+        import process_monitor
+        import spike_reporter
+        from monitor import Snapshot
+        from process_monitor import ProcessInfo
+
+        def proc(pid, name, cpu):
+            return ProcessInfo(pid=pid, name=name, cpu_percent=cpu, cpu_percent_raw=cpu * 8,
+                               rss_bytes=1, process_uptime_seconds=1, last_active_seconds_ago=0)
+
+        def snap(cpu):
+            return Snapshot(cpu_percent=cpu, ram_percent=50, ram_used=0, ram_total=1,
+                            disk_path="/", disk_percent=None, disk_used=None,
+                            disk_total=None, swap_percent=None, uptime_sec=0,
+                            battery_percent=None, battery_plugged=None,
+                            cpu_logical=8, temp_celsius=None)
+
+        fake = mock.Mock()
+        fake.snapshot.return_value = [proc(1, "chrome.exe", 12.0), proc(2, "chrome.exe", 14.5),
+                                      proc(3, "MsMpEng.exe", 9.0), proc(4, "idle.exe", 0.1)]
+        fake.top_by_rss.return_value = []
+        with tempfile.TemporaryDirectory() as d, \
+             mock.patch.object(process_monitor, "_default_sampler", fake), \
+             mock.patch.object(spike_reporter, "_scan_top_by_rss", return_value=[]):
+            spike_reporter._last_event = {"timestamp": 0.0}
+            spike_reporter.maybe_append_spike_report(snap(10), snap(95), Path(d))
+            text = next(Path(d).glob("spikes-*.md")).read_text(encoding="utf-8")
+        self.assertIn("1. `chrome.exe` — 26.5%", text)
+        self.assertIn("2. `MsMpEng.exe` — 9.0%", text)
+        self.assertNotIn("idle.exe", text)
+        self.assertLess(text.index("chrome.exe"), text.index("MsMpEng.exe"))
+
 
 class TestProbeChains(unittest.TestCase):
     """Verify the GPU/CPU probe chains fall through cleanly."""
