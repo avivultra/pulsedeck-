@@ -28,6 +28,7 @@ history/*.sqlite*
 history/claude_usage.json
 history/claude_spend.json
 history/telegram_reports.json
+history/away_card.json
 history/*.tmp
 history/*.png
 history/spike_reports.md
