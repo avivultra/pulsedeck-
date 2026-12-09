@@ -9,7 +9,9 @@ Scan is on-demand (menu click) — no background thread, zero idle cost.
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
+import time
 from dataclasses import dataclass
 
 import psutil
@@ -125,6 +127,163 @@ def scan_listening_servers(include_system: bool = False) -> list[ListeningServer
     return servers
 
 
+# ---------- what each server is ----------
+
+# Folder names that say nothing about the project a script belongs to.
+_GENERIC_DIRS: frozenset[str] = frozenset({
+    "src", "app", "bin", "scripts", "server", "servers", "dist", "build", "backend", "lib",
+    "data", "pgsql", "x64", "x86", "release", "debug", "current", "api", "web", "www",
+    "public", "htdocs", "site-packages", "node_modules", ".venv", "venv",
+})
+_SCRIPT_EXTS = (".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".php", ".rb", ".jar")
+
+
+@dataclass(frozen=True)
+class ServerInfo:
+    project: str        # "shop-site", "PostgreSQL 16", or "" when unknown
+    clients: int        # established connections to its listening ports right now
+    since: float        # process start (unix time), 0 when unknown
+    service: str        # Windows service name when it (or its launcher) is one
+    protected: bool     # protected by the user's rules: no stop button
+
+
+def _project_from_path(path: str) -> str:
+    """The first meaningful folder name walking up from `path`."""
+    folder = ntpath.dirname(path.replace("/", "\\").rstrip("\\")) if ntpath.splitext(path)[1] else path
+    for _ in range(6):
+        folder = folder.rstrip("\\")
+        name = ntpath.basename(folder)
+        if not name or name.endswith(":"):
+            return ""
+        if name.replace(".", "").isdigit():          # "PostgreSQL\\16\\data" -> "PostgreSQL 16"
+            up = ntpath.basename(ntpath.dirname(folder))
+            return f"{up} {name}" if up and not up.endswith(":") else name
+        if name.lower() not in _GENERIC_DIRS:
+            return name
+        folder = ntpath.dirname(folder)
+    return ""
+
+
+def project_name(parts: list[str], cwd: str = "") -> str:
+    """Guess the project from a command line (script path, -D data folder) or
+    the working folder. Never returns argument values other than paths."""
+    args = list(parts[1:])
+    for i, arg in enumerate(args):
+        if arg in ("-D", "--data-dir", "--pgdata") and i + 1 < len(args):
+            name = _project_from_path(ntpath.dirname(args[i + 1].rstrip("\\/")))
+            if name:
+                return name
+    for arg in args:
+        if not arg.startswith("-") and arg.lower().endswith(_SCRIPT_EXTS):
+            name = _project_from_path(arg)
+            if name:
+                return name
+    low = ntpath.normcase(cwd or "")
+    win = ntpath.normcase(os.environ.get("SystemRoot", r"C:\Windows"))
+    if cwd and not low.startswith(win) and ntpath.splitdrive(cwd)[1].strip("\\/"):
+        return _project_from_path(cwd)
+    return ""
+
+
+def _service_pids() -> dict[int, str]:
+    out: dict[int, str] = {}
+    if os.name != "nt":
+        return out
+    try:
+        for svc in psutil.win_service_iter():
+            try:
+                pid = svc.pid()
+                if pid:
+                    out[pid] = svc.name()
+            except (psutil.Error, OSError):
+                continue
+    except (psutil.Error, OSError, AttributeError):
+        log.debug("service list unavailable", exc_info=True)
+    return out
+
+
+def explain(servers: list[ListeningServer], *, conns=None, services=None,
+            rules=None) -> dict[int, ServerInfo]:
+    """Who each server belongs to and whether anyone uses it. Blocking (a
+    connection list, the service list, a few parent walks): off the Tk thread."""
+    import quiet_sessions
+    from alerts import PROTECTED_NAMES
+    if conns is None:
+        try:
+            conns = psutil.net_connections(kind="inet")
+        except (psutil.AccessDenied, OSError):
+            conns = []
+    services = _service_pids() if services is None else services
+    rules = quiet_sessions.protection() if rules is None else rules
+    out: dict[int, ServerInfo] = {}
+    for srv in servers:
+        clients = sum(1 for c in conns if c.pid == srv.pid and c.status == psutil.CONN_ESTABLISHED
+                      and getattr(c.laddr, "port", None) in srv.ports)
+        project = service = cwd = cmd = ""
+        since = 0.0
+        try:
+            proc = psutil.Process(srv.pid)
+            since = float(proc.create_time())
+            chain = [proc]
+            try:
+                chain += proc.parents()[:2]
+            except psutil.Error:
+                pass
+            # A service host that merely launched it (Task Scheduler's svchost)
+            # is not what the server is.
+            service = next((services[p.pid] for p in chain if p.pid in services
+                            and p.name().lower() != "svchost.exe"), "")
+            for p in chain:
+                try:
+                    parts = p.cmdline()
+                except psutil.Error:
+                    continue
+                try:
+                    here = p.cwd()
+                except psutil.Error:
+                    here = ""
+                if p is proc:
+                    cmd, cwd = " ".join(parts), here
+                project = project_name(parts, here)
+                if project:
+                    break
+        except psutil.Error:
+            pass
+        # A protected path word may sit in the script path rather than the
+        # working folder (a scheduled task starts in system32).
+        protected = (srv.name.lower() in PROTECTED_NAMES
+                     or any(w in cmd.lower() for w in getattr(rules, "path_words", ()))
+                     or quiet_sessions.guarded(srv.pid, cwd, cmd, rules))
+        out[srv.pid] = ServerInfo(project=project or service, clients=clients, since=since,
+                                  service=service, protected=protected)
+    return out
+
+
+def _ago(since: float) -> str:
+    if not since:
+        return ""
+    minutes = int(max(0.0, time.time() - since) // 60)
+    if minutes < 60:
+        return tr(f"רץ {minutes} דק'", f"running {minutes} min")
+    hours = minutes // 60
+    if hours < 48:
+        return tr(f"רץ {hours} שע'", f"running {hours} h")
+    return tr(f"רץ {hours // 24} ימים", f"running {hours // 24} days")
+
+
+def describe_line(info: ServerInfo) -> str:
+    """The card's second line: project · in use or not · since when."""
+    bits = []
+    if info.project:
+        bits.append(tr(f"פרויקט: {i18n.ltr(info.project)}", f"Project: {info.project}"))
+    bits.append(tr(f"בשימוש עכשיו ({info.clients} חיבורים)", f"In use now ({info.clients} connections)")
+                if info.clients else tr("לא בשימוש עכשיו", "Not in use right now"))
+    ago = _ago(info.since)
+    if ago:
+        bits.append(ago)
+    return i18n.bidi("  ·  ".join(bits))
+
+
 # ---------- UI panel ----------
 
 def open_servers_panel(parent) -> "object":
@@ -167,16 +326,35 @@ def open_servers_panel(parent) -> "object":
     canvas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=8)
     scrollbar.pack(side="right", fill="y")
 
+    infos: dict[int, ServerInfo] = {}
+
     def _stop_server(srv: ListeningServer) -> None:
-        ports_str = ", ".join(str(p) for p in srv.ports[:5])
+        info = infos.get(srv.pid)
+        if info is not None and info.protected:
+            return                      # no button is drawn; belt and braces
         # try_terminate already asks confirmation + blocks protected names
         if try_terminate(srv.pid, srv.name, win):
             _refresh()
 
     def _refresh() -> None:
+        from ghost_panel import _run_in_background
+        subtitle_var.set(tr("סורק…", "Scanning…"))
+
+        def work():
+            found = scan_listening_servers()
+            return found, explain(found)
+
+        _run_in_background(win, work, _show)
+
+    def _show(result) -> None:
         for child in body.winfo_children():
             child.destroy()
-        servers = scan_listening_servers()
+        if isinstance(result, BaseException):
+            subtitle_var.set(tr("הסריקה נכשלה", "The scan failed"))
+            return
+        servers, found_infos = result
+        infos.clear()
+        infos.update(found_infos)
         subtitle_var.set(
             tr(f"{len(servers)} תהליכים מאזינים לפורטים  ·  לחץ ✕ לכיבוי (עם אישור)",
                f"{len(servers)} processes listening on ports  ·  click ✕ to stop (with confirmation)")
@@ -215,9 +393,25 @@ def open_servers_panel(parent) -> "object":
                 meta_bits.append(srv.cmdline_hint)
             tk.Label(content, text="  ·  ".join(meta_bits), bg=PANEL_HI, fg=DIM,
                      font=("Segoe UI", 9), anchor=i18n.ANCHOR()).pack(fill="x", pady=(2, 0))
+            info = infos.get(srv.pid)
+            if info is not None:
+                tk.Label(content, text=describe_line(info), bg=PANEL_HI,
+                         fg=GREEN if info.clients else FG, font=("Segoe UI", 9),
+                         anchor=i18n.ANCHOR()).pack(fill="x", pady=(2, 0))
+                if info.service:
+                    tk.Label(content, text=i18n.bidi(tr(
+                        f"שירות Windows ({i18n.ltr(info.service)}) · עולה מחדש עם המחשב",
+                        f"Windows service ({info.service}) · starts again with the PC")),
+                        bg=PANEL_HI, fg=DIM, font=("Segoe UI", 8),
+                        anchor=i18n.ANCHOR()).pack(fill="x")
 
             action = tk.Frame(content, bg=PANEL_HI)
             action.pack(fill="x", pady=(5, 0))
+            if info is not None and info.protected:
+                tk.Label(action, text=i18n.bidi(tr("🛡 מוגן לפי ההגדרות שלך · לא מציעים לכבות",
+                                                   "🛡 Protected by your settings · not offered")),
+                         bg=PANEL_HI, fg=DIM, font=("Segoe UI", 9)).pack(side="left")
+                continue
             tk.Button(action, text=tr("✕  כבה שרת", "✕  Stop server"), bg=PANEL_HI, fg=BAD,
                       font=("Segoe UI", 9, "bold"), relief="flat", bd=0,
                       activebackground=BAD, activeforeground="white",
