@@ -211,15 +211,17 @@ def hidden_targets(culprits: dict[str, float], *, sampler=None) -> list:
     """Programs that ran with no visible window while the user was away:
     every browser without a window (or started --headless), and any other
     program that held at least HIDDEN_MIN_CPU % while away. Same protections
-    as "Clean all". Runtimes (node, python …) are left to the ghost sweeper,
-    which knows a forgotten script from a server or a bridge; they still
-    appear in the "who caused it" list. A non-browser that listens on a port
-    is a server and is skipped. Blocking (a process walk): call it off the
-    Tk thread."""
+    as "Clean all". A non-browser that listens on a port is a server and is
+    skipped. A runtime (node, python …) is offered only when it was busy,
+    its command line is readable (an elevated helper's is not), it is not
+    a Claude Code process, and it holds no live connection: a bot or a
+    bridge talks to the network, a forgotten loop does not. Blocking (a
+    process walk): call it off the Tk thread."""
     import psutil
 
     import quiet_sessions
     from alerts import PROTECTED_NAMES
+    from claude_sessions import is_claude_code
     from ghost_sweeper import INTERESTING_NAMES, NEVER_REPORT, _is_current_user, protected_dir_of
     from idle_cleanup import (KEEP_NAMES, CleanupTarget, _ancestor_pids, _read_or_blank,
                               _self_and_ancestors, _windows_dir, visible_window_pids)
@@ -231,13 +233,17 @@ def hidden_targets(culprits: dict[str, float], *, sampler=None) -> list:
 
     busy = {n.lower(): c for n, c in culprits.items()}
     rules = quiet_sessions.protection()
-    skip = INTERESTING_NAMES | NEVER_REPORT | PROTECTED_NAMES | KEEP_NAMES
+    skip = NEVER_REPORT | PROTECTED_NAMES | KEEP_NAMES
     exclude = _self_and_ancestors()
     windowed = visible_window_pids()
     listening: set[int] = set()
+    talking: set[int] = set()
     try:
-        listening = {c.pid for c in psutil.net_connections(kind="inet")
-                     if c.pid and c.status == psutil.CONN_LISTEN}
+        for c in psutil.net_connections(kind="inet"):
+            if c.pid and c.status == psutil.CONN_LISTEN:
+                listening.add(c.pid)
+            elif c.pid and c.status == psutil.CONN_ESTABLISHED:
+                talking.add(c.pid)
     except (psutil.AccessDenied, OSError):
         log.debug("net_connections unavailable", exc_info=True)
     win_dir = _windows_dir()
@@ -254,15 +260,23 @@ def hidden_targets(culprits: dict[str, float], *, sampler=None) -> list:
             headless = "--headless" in cmdline
             if not (low in BROWSERS or headless or busy.get(low, 0.0) >= HIDDEN_MIN_CPU):
                 continue
+            runtime = low in INTERESTING_NAMES and not headless
+            if runtime and not cmdline:
+                continue                      # unreadable: elevated or not ours
+            exe_raw = proc.exe() or ""
+            if is_claude_code(proc.info["name"], exe_raw, cmdline):
+                continue
             family = [proc] + [c for c in proc.children(recursive=True) if c.name().lower() == low]
             members = tuple(m.pid for m in family)
             if any(p in windowed for p in (*members, *_ancestor_pids(proc.pid))):
                 continue
             if low not in BROWSERS and not headless and any(m in listening for m in members):
                 continue
+            if runtime and any(m in talking for m in members):
+                continue
             if not _is_current_user(proc.username()):
                 continue
-            exe = ntpath.normcase(proc.exe() or "")
+            exe = ntpath.normcase(exe_raw)
             if not exe or exe.startswith(win_dir):
                 continue
             cwd = _read_or_blank(proc, "cwd")
@@ -276,6 +290,8 @@ def hidden_targets(culprits: dict[str, float], *, sampler=None) -> list:
             continue
         why = (tr("דפדפן במצב נסתר (headless)", "headless browser") if headless
                else tr("דפדפן בלי חלון גלוי", "browser with no visible window") if low in BROWSERS
+               else tr("סקריפט שרץ בלי חלון גלוי", "script running with no visible window")
+               if runtime
                else tr("רץ בלי חלון גלוי", "running with no visible window"))
         cpu = busy.get(low)
         if cpu:

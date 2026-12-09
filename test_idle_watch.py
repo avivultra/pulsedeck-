@@ -141,10 +141,11 @@ class FakeProc:
 
 
 class Hidden(unittest.TestCase):
-    def run_with(self, procs, culprits, windowed=(), listening=()):
+    def run_with(self, procs, culprits, windowed=(), listening=(), talking=()):
         import psutil
         import quiet_sessions
-        conns = [mock.Mock(pid=p, status=psutil.CONN_LISTEN) for p in listening]
+        conns = ([mock.Mock(pid=p, status=psutil.CONN_LISTEN) for p in listening]
+                 + [mock.Mock(pid=p, status=psutil.CONN_ESTABLISHED) for p in talking])
         with mock.patch("psutil.process_iter", return_value=procs), \
              mock.patch("psutil.net_connections", return_value=conns), \
              mock.patch("idle_cleanup.visible_window_pids", return_value=set(windowed)), \
@@ -164,16 +165,27 @@ class Hidden(unittest.TestCase):
         headless = FakeProc(20, "msedge.exe", cmd="msedge.exe --headless=new")
         app = FakeProc(30, "helper.exe")
         lazy = FakeProc(31, "quiet.exe")
-        script = FakeProc(32, "node.exe")                 # runtimes: the ghost sweeper's job
         server = FakeProc(33, "server.exe")               # listens on a port
-        got = self.run_with([chrome, renderer, headless, app, lazy, script, server],
+        got = self.run_with([chrome, renderer, headless, app, lazy, server],
                             {"chrome.exe": 30.0, "helper.exe": 12.0, "quiet.exe": 1.0,
-                             "node.exe": 50.0, "server.exe": 40.0}, listening={33})
+                             "server.exe": 40.0}, listening={33})
         names = [t.name for t in got]
         self.assertEqual(names, ["chrome.exe", "helper.exe", "msedge.exe"])   # busiest first
         self.assertEqual(got[0].member_pids, (10, 11))
         self.assertIn("headless", got[2].detail.lower())
         self.assertTrue(all(t.kind == "hidden" for t in got))
+
+    def test_a_busy_forgotten_script_is_offered_but_bots_and_helpers_are_not(self):
+        loop = FakeProc(40, "node.exe", cmd="node loop.js")
+        bot = FakeProc(41, "python.exe", cmd="python bot.py")              # talks to the network
+        elevated = FakeProc(42, "pythonw.exe", cmd="")                     # cmdline unreadable
+        quiet = FakeProc(43, "deno.exe", cmd="deno run x.ts")              # not busy
+        chat = FakeProc(44, "claude.exe", cmd="claude --resume abc", exe=r"C:\Apps\claude-code\claude.exe")
+        got = self.run_with([loop, bot, elevated, quiet, chat],
+                            {"node.exe": 20.0, "python.exe": 30.0, "pythonw.exe": 40.0,
+                             "deno.exe": 1.0, "claude.exe": 25.0}, talking={41})
+        self.assertEqual([t.name for t in got], ["node.exe"])
+        self.assertIn(idle_watch.tr("סקריפט", "script"), got[0].detail)
 
     def test_never_offers_what_the_user_can_see_or_must_keep(self):
         seen = FakeProc(10, "chrome.exe")
