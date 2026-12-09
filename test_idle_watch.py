@@ -17,8 +17,8 @@ from idle_cleanup import MIB, CleanupTarget  # noqa: E402
 from idle_watch import AwaySummary, AwayTracker  # noqa: E402
 
 
-def T(pid, name="chrome.exe", detail="browser with no visible window", members=()):
-    return CleanupTarget(pid=pid, name=name, create_time=1.0, rss_bytes=300 * MIB, kind="hidden",
+def T(pid, name="chrome.exe", detail="browser with no visible window", members=(), kind="hidden"):
+    return CleanupTarget(pid=pid, name=name, create_time=1.0, rss_bytes=300 * MIB, kind=kind,
                          detail=detail, member_pids=tuple(members) or (pid,))
 
 
@@ -141,7 +141,7 @@ class FakeProc:
 
 
 class Hidden(unittest.TestCase):
-    def run_with(self, procs, culprits, windowed=(), listening=(), talking=()):
+    def run_with(self, procs, culprits, windowed=(), listening=(), talking=(), ancestors=None):
         import psutil
         import quiet_sessions
         conns = ([mock.Mock(pid=p, status=psutil.CONN_LISTEN) for p in listening]
@@ -150,7 +150,8 @@ class Hidden(unittest.TestCase):
              mock.patch("psutil.net_connections", return_value=conns), \
              mock.patch("idle_cleanup.visible_window_pids", return_value=set(windowed)), \
              mock.patch("idle_cleanup._self_and_ancestors", return_value={1}), \
-             mock.patch("idle_cleanup._ancestor_pids", return_value=[]), \
+             mock.patch("idle_cleanup._ancestor_pids",
+                        side_effect=lambda pid: (ancestors or {}).get(pid, [])), \
              mock.patch("idle_cleanup._windows_dir", return_value="c:\\windows\\"), \
              mock.patch("ghost_sweeper._is_current_user", side_effect=lambda u: u == "me"), \
              mock.patch("pulsedeck_mcp._server_dirs", return_value=()), \
@@ -292,10 +293,17 @@ class Watch(_TkTest):
         closer = patcher.start()
         self.addCleanup(patcher.stop)
 
-        def card(root, s, hidden):
+        gone_hooks = []
+
+        def card(root, s, hidden, on_gone=None):
             c = mock.Mock(gone=False)
             cards.append((s, hidden))
+            gone_hooks.append(on_gone)
             return c
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pending = Path(tmp.name) / "away_card.json"
 
         with mock.patch.object(idle_watch, "programs_now",
                                return_value=(40.0, {"chrome.exe": 33.0})):
@@ -303,12 +311,16 @@ class Watch(_TkTest):
                                      sampler_getter=lambda: sampler, card=card,
                                      find_hidden=lambda c: asked.append(c) or [T(9)],
                                      report=lambda s, h: reports.append(h),
-                                     tick_sec=3600, clock=lambda: next(clock))
+                                     tick_sec=3600, clock=lambda: next(clock),
+                                     pending_path=pending, restore_delay=3600)
             self.addCleanup(w.stop)
             w.enabled = True
             for _ in range(7):
                 w.tick()
         self.wait_for(lambda: cards)
+        self.assertTrue(pending.exists())                 # an unanswered card is remembered
+        gone_hooks[0]()
+        self.assertFalse(pending.exists())                # answered: forgotten
         self.assertEqual(len(cards), 1)
         self.assertEqual(asked, [{"chrome.exe": 33.0}])
         self.assertEqual(len(reports), 1)
@@ -318,12 +330,111 @@ class Watch(_TkTest):
 
     def test_switched_off_reads_nothing(self):
         reader = mock.Mock(return_value=9999)
-        w = idle_watch.IdleWatch(self.root, idle_reader=reader, sampler_getter=lambda: None,
-                                 tick_sec=3600)
+        with tempfile.TemporaryDirectory() as d:
+            w = idle_watch.IdleWatch(self.root, idle_reader=reader, sampler_getter=lambda: None,
+                                     tick_sec=3600, pending_path=Path(d) / "p.json",
+                                     restore_delay=3600)
         self.addCleanup(w.stop)
         w.enabled = False
         w.tick()
         reader.assert_not_called()
+
+
+class Restore(_TkTest):
+    def make(self, raw, now):
+        cards, reports = [], []
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pending = Path(tmp.name) / "away_card.json"
+        if raw is not None:
+            import json
+            pending.write_text(json.dumps(raw), encoding="utf-8")
+        w = idle_watch.IdleWatch(self.root, idle_reader=lambda: 0, sampler_getter=lambda: None,
+                                 card=lambda r, s, h, on_gone=None: cards.append((s, h)) or mock.Mock(gone=False),
+                                 find_hidden=lambda c: [T(4)], report=lambda s, h: reports.append(s),
+                                 tick_sec=3600, clock=lambda: now, pending_path=pending,
+                                 restore_delay=3600)
+        self.addCleanup(w.stop)
+        return w, cards, reports, pending
+
+    RAW = {"started": 1000.0, "ended": 5000.0, "busy_seconds": 600.0,
+           "longest_busy_seconds": 600.0, "top": [["chrome.exe", 25.0]]}
+
+    def test_an_unanswered_card_comes_back_after_a_restart_without_a_second_report(self):
+        w, cards, reports, pending = self.make(self.RAW, now=6000.0)
+        w.restore()
+        self.wait_for(lambda: cards)
+        self.assertEqual(cards[0][0].top, [("chrome.exe", 25.0)])
+        self.assertEqual([t.pid for t in cards[0][1]], [4])   # found again, not read from disk
+        self.assertEqual(reports, [])
+
+    def test_an_old_or_broken_note_is_dropped(self):
+        w, cards, _r, pending = self.make(self.RAW, now=5000.0 + idle_watch.RESTORE_MAX_AGE_SEC + 1)
+        w.restore()
+        self.root.update()
+        self.assertEqual(cards, [])
+        self.assertFalse(pending.exists())
+        w, cards, _r, pending = self.make({"started": "x"}, now=6000.0)
+        w.restore()
+        self.root.update()
+        self.assertEqual(cards, [])
+
+
+class Windowed(_TkTest):
+    def test_busy_program_with_a_window_gets_show_and_a_confirmed_close(self):
+        verified, closed, raised, asked = [], [], [], []
+        win_t = T(7, detail="open in a window", kind="windowed")
+        answers = iter([False, True])
+        card = idle_watch.AwayCard(
+            self.root, summary(), [T(1), win_t],
+            verify=lambda ts: (verified.append([t.pid for t in ts]) or (list(ts), [])),
+            closer=lambda ts: (closed.append([t.pid for t in ts]) or [(t, "closed") for t in ts]),
+            confirm=lambda parent, t: asked.append(t.pid) or next(answers),
+            raise_window=lambda pids: raised.append(tuple(pids)), area=AREA)
+        self.assertEqual([t.pid for t in card.windowed], [7])
+        self.assertEqual([t.pid for t in card.hidden], [1])
+        card.show(card.windowed[0])
+        self.assertEqual(raised, [(7,)])
+        self.assertEqual(closed, [])
+        card.close_one(card.windowed[0])                  # declined
+        self.root.update()
+        self.assertEqual(closed, [])
+        card.close_one(card.windowed[0])                  # confirmed
+        self.wait_for(lambda: closed)
+        self.assertEqual(closed, [[7]])
+        self.assertEqual(asked, [7, 7])
+
+    def test_close_all_never_includes_a_windowed_program(self):
+        closed = []
+        win_t = T(7, kind="windowed")
+        card = idle_watch.AwayCard(
+            self.root, summary(), [T(1), T(2, name="node.exe"), win_t],
+            verify=lambda ts: (list(ts), []),
+            closer=lambda ts: (closed.append([t.pid for t in ts]) or [(t, "closed") for t in ts]),
+            confirm=lambda parent, t: True, raise_window=lambda pids: None, area=AREA)
+        card.close_all()
+        self.wait_for(lambda: closed)
+        self.assertEqual(closed, [[1, 2]])
+
+    def test_windowed_targets_selected_only_when_busy(self):
+        busy_chrome = FakeProc(10, "chrome.exe")
+        idle_app = FakeProc(20, "editor.exe")
+        from_terminal = FakeProc(30, "worker.exe")
+        h = Hidden()
+        got = h.run_with([busy_chrome, idle_app, from_terminal],
+                         {"chrome.exe": 25.0, "editor.exe": 0.5, "worker.exe": 30.0},
+                         windowed={10, 20, 99}, ancestors={30: [99]})
+        self.assertEqual([(t.name, t.kind) for t in got], [("chrome.exe", "windowed")])
+
+    def test_verify_does_not_cancel_a_windowed_close_for_its_window(self):
+        alive = mock.Mock()
+        alive.create_time.return_value = 1.0
+        t = T(1, kind="windowed")
+        with mock.patch("psutil.Process", return_value=alive), \
+             mock.patch("idle_cleanup.visible_window_pids", return_value={1}), \
+             mock.patch("idle_cleanup._ancestor_pids", return_value=[]):
+            ok, skipped = idle_watch.verify_hidden([t])
+        self.assertEqual([x.pid for x in ok], [1])
 
 
 class NeverClosesOnItsOwn(unittest.TestCase):

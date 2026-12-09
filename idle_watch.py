@@ -35,6 +35,8 @@ BROWSERS = frozenset({"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "o
                       "vivaldi.exe", "chromium.exe"})
 HIDDEN_MIN_CPU = 3.0        # % of the machine while away to be listed as a hidden culprit
 TOP_N = 5
+RESTORE_DELAY_SEC = 20      # after a restart, re-show an unanswered card once the sampler is warm
+RESTORE_MAX_AGE_SEC = 12 * 3600
 
 
 # ---------------------------------------------------------------- settings / input
@@ -268,8 +270,11 @@ def hidden_targets(culprits: dict[str, float], *, sampler=None) -> list:
                 continue
             family = [proc] + [c for c in proc.children(recursive=True) if c.name().lower() == low]
             members = tuple(m.pid for m in family)
-            if any(p in windowed for p in (*members, *_ancestor_pids(proc.pid))):
-                continue
+            own_window = any(m in windowed for m in members)
+            if not own_window and any(p in windowed for p in _ancestor_pids(proc.pid)):
+                continue                      # started from an open terminal or editor
+            if own_window and busy.get(low, 0.0) < HIDDEN_MIN_CPU:
+                continue                      # open in a window and not the culprit
             if low not in BROWSERS and not headless and any(m in listening for m in members):
                 continue
             if runtime and any(m in talking for m in members):
@@ -288,7 +293,8 @@ def hidden_targets(culprits: dict[str, float], *, sampler=None) -> list:
             create_time = proc.create_time()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
-        why = (tr("דפדפן במצב נסתר (headless)", "headless browser") if headless
+        why = (tr("פתוח בחלון שאתה רואה", "open in a window you can see") if own_window
+               else tr("דפדפן במצב נסתר (headless)", "headless browser") if headless
                else tr("דפדפן בלי חלון גלוי", "browser with no visible window") if low in BROWSERS
                else tr("סקריפט שרץ בלי חלון גלוי", "script running with no visible window")
                if runtime
@@ -297,14 +303,16 @@ def hidden_targets(culprits: dict[str, float], *, sampler=None) -> list:
         if cpu:
             why += tr(f" · {cpu:.0f}% מהמעבד בזמן שלא היית", f" · {cpu:.0f}% CPU while you were away")
         out.append(CleanupTarget(pid=proc.pid, name=proc.info["name"], create_time=create_time,
-                                 rss_bytes=rss, kind="hidden", detail=why, member_pids=members,
+                                 rss_bytes=rss, kind="windowed" if own_window else "hidden",
+                                 detail=why, member_pids=members,
                                  cwd=cwd, cmdline=cmdline))
     out.sort(key=lambda t: (busy.get(t.name.lower(), 0.0), t.rss_bytes), reverse=True)
     return out
 
 
 def verify_hidden(targets: list) -> tuple[list, list]:
-    """Right before closing: still the same process, and still no window."""
+    """Right before closing: still the same process, and (for a hidden one)
+    still no window. A windowed one was confirmed in a dialog instead."""
     import psutil
     from idle_cleanup import _ancestor_pids, visible_window_pids
     windowed = visible_window_pids()
@@ -316,7 +324,8 @@ def verify_hidden(targets: list) -> tuple[list, list]:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             skipped.append((t, tr("כבר לא רץ", "no longer running")))
             continue
-        if any(p in windowed for p in (*t.member_pids, *_ancestor_pids(t.pid))):
+        if t.kind != "windowed" and any(p in windowed for p in (*t.member_pids,
+                                                                  *_ancestor_pids(t.pid))):
             skipped.append((t, tr("נפתח לו חלון", "it opened a window")))
             continue
         ok.append(t)
@@ -338,6 +347,49 @@ def outcome_text(result) -> str:
     return "\n".join(parts)
 
 
+def bring_to_front(pids) -> bool:
+    """Restore and raise the first visible titled window of these processes."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        wanted = set(pids)
+        found: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _l):
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if (pid.value in wanted and user32.IsWindowVisible(hwnd)
+                    and user32.GetWindowTextLengthW(hwnd) > 0):
+                found.append(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        if not found:
+            return False
+        user32.ShowWindow(found[0], 9)          # SW_RESTORE
+        user32.SetForegroundWindow(found[0])
+        return True
+    except Exception:
+        log.debug("Could not raise the window", exc_info=True)
+        return False
+
+
+def _confirm_windowed(parent, t) -> bool:
+    from tkinter import messagebox
+    return messagebox.askyesno(
+        tr("לסגור תוכנה עם חלון פתוח?", "Close a program with an open window?"),
+        tr(f"ל-{t.name} יש חלון פתוח.\nלסגור אותו? מה שלא נשמר בו ייסגר "
+           f"(Chrome מציע לשחזר את הטאבים בפתיחה הבאה).",
+           f"{t.name} has an open window.\nClose it? Anything unsaved in it is lost "
+           f"(Chrome offers to restore the tabs next time)."),
+        parent=parent)
+
+
 def _default_close(targets):
     from idle_cleanup import close_targets
     return close_targets(targets)
@@ -351,7 +403,8 @@ class AwayCard:
 
     def __init__(self, root, summary: AwaySummary, hidden: list, *, verify=verify_hidden,
                  closer=_default_close, on_gone: Callable[[], object] = lambda: None,
-                 area: tuple[int, int, int, int] | None = None) -> None:
+                 area: tuple[int, int, int, int] | None = None,
+                 confirm=_confirm_windowed, raise_window=bring_to_front) -> None:
         import tkinter as tk
 
         from cleanup_offer import _mb, _screen_area
@@ -359,6 +412,7 @@ class AwayCard:
 
         self.root, self.summary, self.hidden = root, summary, list(hidden)
         self._verify, self._closer, self._on_gone = verify, closer, on_gone
+        self._confirm, self._raise = confirm, raise_window
         self.gone = False
         self.closed: set[int] = set()
 
@@ -388,12 +442,17 @@ class AwayCard:
                      anchor=ANCHOR(), justify=JUSTIFY()).pack(fill="x")
 
         self.rows: dict[int, tuple] = {}
-        if self.hidden:
-            tk.Label(frame, text=bidi(tr("רצים בלי חלון שאתה רואה — אפשר לסגור",
-                                         "Running with no window you can see — can be closed")),
-                     bg=BG, fg=CLEAN, font=("Segoe UI", 9, "bold"), anchor=ANCHOR()
-                     ).pack(fill="x", pady=(8, 2))
-            for t in self.hidden:
+        self.windowed = [t for t in self.hidden if t.kind == "windowed"]
+        self.hidden = [t for t in self.hidden if t.kind != "windowed"]
+        sections = ((self.hidden, tr("רצים בלי חלון שאתה רואה — אפשר לסגור",
+                                     "Running with no window you can see — can be closed")),
+                    (self.windowed, tr("פתוחים בחלון ועמוסים", "Open in a window and busy")))
+        for group, title in sections:
+            if not group:
+                continue
+            tk.Label(frame, text=bidi(title), bg=BG, fg=CLEAN, font=("Segoe UI", 9, "bold"),
+                     anchor=ANCHOR()).pack(fill="x", pady=(8, 2))
+            for t in group:
                 row = tk.Frame(frame, bg=PANEL_HI, padx=8, pady=4)
                 row.pack(fill="x", pady=1)
                 btn = tk.Button(row, text=tr("סגור", "Close"), bg=BAD, fg="white", relief="flat",
@@ -401,6 +460,11 @@ class AwayCard:
                                 activebackground=BAD, activeforeground="white",
                                 command=lambda t=t: self.close_one(t))
                 btn.pack(side=SIDE_END())
+                if t.kind == "windowed":
+                    tk.Button(row, text=tr("הצג", "Show"), bg=PANEL, fg=FG, relief="flat", bd=0,
+                              font=("Segoe UI", 8), cursor="hand2", padx=8,
+                              activebackground=PANEL,
+                              command=lambda t=t: self.show(t)).pack(side=SIDE_END(), padx=4)
                 text = bidi(f"{ltr(t.name)} · {_mb(t.rss_bytes)}") + "\n" + bidi(t.detail)
                 lbl = tk.Label(row, text=text, bg=PANEL_HI, fg=FG, font=("Segoe UI", 8),
                                anchor=ANCHOR(), justify=JUSTIFY())
@@ -452,11 +516,19 @@ class AwayCard:
         _run_in_background(self.win, work, self._show_outcome)
 
     def close_one(self, t) -> None:
-        """The user pressed "Close" on one row."""
+        """The user pressed "Close" on one row. A program with an open window
+        asks once more: closing it loses what is open in it."""
+        if t.kind == "windowed" and not self._confirm(self.win, t):
+            return
         self._run([t])
 
+    def show(self, t) -> None:
+        """The user pressed "Show": raise its window, close nothing."""
+        self._raise(t.member_pids or (t.pid,))
+
     def close_all(self) -> None:
-        """The user pressed "Close them all"."""
+        """The user pressed "Close them all": the windowless ones only. A
+        program with a window is closed from its own row."""
         self._run([t for t in self.hidden if t.pid not in self.closed])
 
     def _show_outcome(self, result) -> None:
@@ -496,7 +568,8 @@ class IdleWatch:
 
     def __init__(self, root, *, idle_reader=seconds_since_input, sampler_getter=None,
                  card=AwayCard, find_hidden=hidden_targets, report=write_report,
-                 tick_sec: float = TICK_SEC, clock=time.time) -> None:
+                 tick_sec: float = TICK_SEC, clock=time.time, pending_path=None,
+                 restore_delay: float = RESTORE_DELAY_SEC) -> None:
         if sampler_getter is None:
             from process_monitor import peek_default_sampler as sampler_getter
         self.root, self._idle, self._sampler = root, idle_reader, sampler_getter
@@ -507,7 +580,12 @@ class IdleWatch:
         self.tracker = AwayTracker(float(cfg["idle_minutes"]) * 60, float(cfg["busy_percent"]),
                                    float(cfg["busy_minutes"]) * 60, tick_sec)
         self.current = None
+        if pending_path is None:
+            from metric_history import DEFAULT_SPIKES_DIR
+            pending_path = DEFAULT_SPIKES_DIR.parent / "away_card.json"
+        self.pending_path = pending_path
         self._job = root.after(int(tick_sec * 1000), self.tick)
+        self._restore_job = root.after(int(restore_delay * 1000), self.restore)
 
     def tick(self) -> None:
         self._job = self.root.after(int(self.tick_sec * 1000), self.tick)
@@ -524,31 +602,69 @@ class IdleWatch:
         if summary is not None:
             self._back(summary)
 
-    def _back(self, summary: AwaySummary) -> None:
+    def _back(self, summary: AwaySummary, *, report: bool = True) -> None:
         from ghost_panel import _run_in_background
         culprits = dict(summary.top)
 
         def work():
             hidden = self._find_hidden(culprits)
-            try:
-                self._report(summary, hidden)
-            except Exception:
-                log.exception("Could not write the away entry")
+            if report:
+                try:
+                    self._report(summary, hidden)
+                except Exception:
+                    log.exception("Could not write the away entry")
             return hidden
 
         def done(result) -> None:
             hidden = [] if isinstance(result, BaseException) else result
             if self.current is not None and not self.current.gone:
                 self.current.dismiss()
-            self.current = self._card(self.root, summary, hidden)
+            self._save_pending(summary)
+            self.current = self._card(self.root, summary, hidden, on_gone=self._clear_pending)
 
         _run_in_background(self.root, work, done)
 
-    def stop(self) -> None:
+    # An unanswered card survives a restart: names and numbers, kept locally.
+    def _save_pending(self, summary: AwaySummary) -> None:
+        import json
         try:
-            self.root.after_cancel(self._job)
-        except Exception:
+            self.pending_path.write_text(json.dumps({
+                "started": summary.started, "ended": summary.ended,
+                "busy_seconds": summary.busy_seconds,
+                "longest_busy_seconds": summary.longest_busy_seconds,
+                "top": summary.top}), encoding="utf-8")
+        except OSError:
+            log.debug("Could not remember the away card", exc_info=True)
+
+    def _clear_pending(self) -> None:
+        try:
+            self.pending_path.unlink()
+        except OSError:
             pass
+
+    def restore(self) -> None:
+        """At start: re-show the card PulseDeck was showing when it stopped,
+        if it is recent. The hidden list is found again, not trusted from disk."""
+        import json
+        try:
+            raw = json.loads(self.pending_path.read_text(encoding="utf-8"))
+            summary = AwaySummary(started=float(raw["started"]), ended=float(raw["ended"]),
+                                  busy_seconds=float(raw["busy_seconds"]),
+                                  longest_busy_seconds=float(raw["longest_busy_seconds"]),
+                                  top=[(str(n), float(c)) for n, c in raw["top"]])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if not self.enabled or self._clock() - summary.ended > RESTORE_MAX_AGE_SEC:
+            self._clear_pending()
+            return
+        self._back(summary, report=False)
+
+    def stop(self) -> None:
+        for job in (self._job, self._restore_job):
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
 
 
 def start(root) -> IdleWatch:
